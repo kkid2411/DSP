@@ -25,6 +25,9 @@ let loadingCount = 0;
 let modeLabel = "None";
 let eqResponseTimeout = null;
 let lastEqResponse = null;
+let eqUpdateTimer = null;
+let eqRunId = 0;
+let eqIsRunning = false;
 
 async function refreshEQResponse() {
   if (!eqCurveCtx) return;
@@ -1184,6 +1187,72 @@ async function processEQ() {
   }
 }
 
+function scheduleEqApply(options = {}) {
+  const { wasPlaying = false, savedPosition = 0 } = options;
+  clearTimeout(eqUpdateTimer);
+  const runId = ++eqRunId;
+  eqUpdateTimer = setTimeout(
+    () => performEqUpdate(runId, { wasPlaying, savedPosition }),
+    300
+  );
+}
+
+async function performEqUpdate(runId, { wasPlaying, savedPosition }) {
+  if (runId !== eqRunId) return;
+  if (eqIsRunning) return;
+
+  eqIsRunning = true;
+  try {
+    await processEQ();
+    if (runId !== eqRunId) return;
+
+    if (wasPlaying) {
+      const newAudio = await loadAudioWithEQ();
+      if (!newAudio) return;
+
+      newAudio.currentTime = savedPosition;
+
+      try {
+        if (audioContext && audioContext.state === "suspended") {
+          await audioContext.resume();
+        }
+
+        setupWebAudioAPI(newAudio);
+
+        await newAudio.play();
+        isPlaying = true;
+        togglePlayPauseIcon();
+      } catch (error) {
+        if (error.name !== "AbortError") {
+          console.error("Error playing audio:", error);
+        }
+        return;
+      }
+
+      if (seekbarUpdateInterval) {
+        clearInterval(seekbarUpdateInterval);
+      }
+      seekbarUpdateInterval = setInterval(() => {
+        if (newAudio && newAudio.duration && !isDragging) {
+          currentPosition = newAudio.currentTime / newAudio.duration;
+          updateSeekbar(currentPosition);
+        }
+      }, 100);
+
+      if (fftUpdateInterval) {
+        clearInterval(fftUpdateInterval);
+      }
+      fftUpdateInterval = setInterval(() => {
+        updateRealTimeVisualization();
+      }, 50);
+    }
+  } catch (error) {
+    console.error("EQ update error:", error);
+  } finally {
+    eqIsRunning = false;
+  }
+}
+
 function updateEQGain(bandIndex, value) {
   const gainDb = (value / 100) * 24 - 12;
   eqGains[bandIndex] = gainDb;
@@ -1213,49 +1282,7 @@ function updateEQGain(bandIndex, value) {
     }
   }
 
-  clearTimeout(window.eqTimeout);
-  window.eqTimeout = setTimeout(async () => {
-    await processEQ();
-
-    if (wasPlaying) {
-      const newAudio = await loadAudioWithEQ();
-      if (newAudio) {
-        newAudio.currentTime = savedPosition;
-        try {
-          if (audioContext && audioContext.state === "suspended") {
-            await audioContext.resume();
-          }
-
-          setupWebAudioAPI(newAudio);
-
-          await newAudio.play();
-          isPlaying = true;
-          togglePlayPauseIcon();
-
-          if (seekbarUpdateInterval) {
-            clearInterval(seekbarUpdateInterval);
-          }
-          seekbarUpdateInterval = setInterval(() => {
-            if (newAudio && newAudio.duration && !isDragging) {
-              currentPosition = newAudio.currentTime / newAudio.duration;
-              updateSeekbar(currentPosition);
-            }
-          }, 100);
-
-          if (fftUpdateInterval) {
-            clearInterval(fftUpdateInterval);
-          }
-          fftUpdateInterval = setInterval(() => {
-            updateRealTimeVisualization();
-          }, 50);
-        } catch (error) {
-          if (error.name !== "AbortError") {
-            console.error("Error playing audio:", error);
-          }
-        }
-      }
-    }
-  }, 300);
+  scheduleEqApply({ wasPlaying, savedPosition });
 }
 
 function updateEQHandlePosition(bar, fill, handle) {
@@ -1706,42 +1733,7 @@ function setupAutoEQ() {
           }
         }
 
-        clearTimeout(window.eqTimeout);
-        window.eqTimeout = setTimeout(async () => {
-          await processEQ();
-          if (wasPlaying) {
-            const newAudio = await loadAudioWithEQ();
-            if (newAudio) {
-              newAudio.currentTime = savedPosition;
-              try {
-                if (audioContext && audioContext.state === "suspended") {
-                  await audioContext.resume();
-                }
-                setupWebAudioAPI(newAudio);
-                await newAudio.play();
-                isPlaying = true;
-                togglePlayPauseIcon();
-
-                if (seekbarUpdateInterval) clearInterval(seekbarUpdateInterval);
-                seekbarUpdateInterval = setInterval(() => {
-                  if (newAudio && newAudio.duration && !isDragging) {
-                    currentPosition = newAudio.currentTime / newAudio.duration;
-                    updateSeekbar(currentPosition);
-                  }
-                }, 100);
-
-                if (fftUpdateInterval) clearInterval(fftUpdateInterval);
-                fftUpdateInterval = setInterval(() => {
-                  updateRealTimeVisualization();
-                }, 50);
-              } catch (error) {
-                if (error.name !== "AbortError") {
-                  console.error("Error playing audio:", error);
-                }
-              }
-            }
-          }
-        }, 200);
+        scheduleEqApply({ wasPlaying, savedPosition });
       } else {
         console.log("Auto-EQ disabled");
       }
