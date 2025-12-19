@@ -1,11 +1,6 @@
 let currentAudioData = null;
 let currentFilename = null;
-let originalData = null;
 let lastProcessedUrl = null;
-let preOriginalData = null;
-let preOriginalUrl = null;
-let preOriginalEqGains = null;
-let eqChangedDuringOriginal = false;
 let eqGains = [0, 0, 0, 0, 0, 0, 0, 0, 0];
 const EQ_FREQS = [63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 const PLAYLIST_STORAGE_KEY = "ncn_playlist";
@@ -17,7 +12,6 @@ let isDraggingEQ = false;
 let draggingEQIndex = -1;
 let isPlaying = false;
 let autoEQEnabled = false;
-let originalMode = false;
 let audioElement = null;
 let seekbarUpdateInterval = null;
 let fftUpdateInterval = null;
@@ -28,6 +22,7 @@ let lastEqResponse = null;
 let eqUpdateTimer = null;
 let eqRunId = 0;
 let eqIsRunning = false;
+let showOriginalOverlay = true; // Toggle hiển thị original overlay
 
 async function refreshEQResponse() {
   if (!eqCurveCtx) return;
@@ -77,7 +72,11 @@ function setLoading(isLoading, message = "Processing...") {
 let audioContext = null;
 let analyserNode = null;
 let audioSource = null;
+let connectedAudioElement = null; // Track audioElement đã kết nối
 let spectrogramData = null;
+let originalAudioBuffer = null;
+let originalAudioSource = null;
+let originalAnalyserNode = null;
 
 let waveformCtx = null;
 let fftCtx = null;
@@ -170,85 +169,6 @@ async function suggestEQFromModel() {
   }
 }
 
-function setOriginalToggle(isOn) {
-  originalMode = isOn;
-  const originalToggle = document.getElementById("originalToggle");
-  if (originalToggle) {
-    originalToggle.checked = isOn;
-  }
-  if (isOn) {
-    preOriginalEqGains = [...eqGains];
-    preOriginalData = cloneData(currentAudioData);
-    preOriginalUrl = lastProcessedUrl || null;
-    eqChangedDuringOriginal = false;
-  }
-}
-
-function applyOriginalCharts() {
-  if (!originalData) return;
-
-  if (waveformCtx && originalData.waveform) {
-    drawWaveform(
-      waveformCtx,
-      originalData.waveform.data,
-      originalData.waveform.time,
-      originalData.duration || 1
-    );
-  }
-
-  if (fftCtx && originalData.fft) {
-    drawFFT(
-      fftCtx,
-      originalData.fft.frequencies,
-      originalData.fft.magnitude_db
-    );
-  }
-  if (originalData.duration) {
-    updateTimelineLabels(originalData.duration);
-  }
-}
-
-function drawOriginalOverlay() {
-  if (!originalData) return;
-
-  if (waveformCtx && originalData.waveform && currentAudioData?.waveform) {
-    drawWaveform(
-      waveformCtx,
-      currentAudioData.waveform.data,
-      currentAudioData.waveform.time,
-      currentAudioData.duration || 1,
-      "#4fb4ff",
-      false
-    );
-
-    drawWaveform(
-      waveformCtx,
-      originalData.waveform.data,
-      originalData.waveform.time,
-      originalData.duration || 1,
-      "#ffd700",
-      true
-    );
-  }
-
-  if (fftCtx && originalData.fft && currentAudioData?.fft) {
-    drawFFT(
-      fftCtx,
-      currentAudioData.fft.frequencies,
-      currentAudioData.fft.magnitude_db,
-      false
-    );
-
-    drawFFT(
-      fftCtx,
-      originalData.fft.frequencies,
-      originalData.fft.magnitude_db,
-      true,
-      "#ffd700"
-    );
-  }
-}
-
 function applyProcessedCharts(source = null) {
   const data = source || currentAudioData;
   if (!data) return;
@@ -261,24 +181,6 @@ function applyProcessedCharts(source = null) {
   }
   if (duration) {
     updateTimelineLabels(duration);
-  }
-
-  if (originalMode && originalData) {
-    drawOriginalOverlay();
-  }
-}
-
-async function toggleOriginalMode(on) {
-  if (originalMode === on) return;
-
-  setOriginalToggle(on);
-
-  if (on) {
-    if (originalData && currentAudioData) {
-      drawOriginalOverlay();
-    }
-  } else {
-    applyProcessedCharts();
   }
 }
 
@@ -379,17 +281,34 @@ function drawFFT(
   const plotWidth = logicalWidth - padding * 2;
   const plotHeight = logicalHeight - padding * 2 - 12;
 
-  const bars = frequencies.length;
-  const barWidth = plotWidth / bars;
-  const minDb = -120;
-  const maxDb = 20;
+  // Adaptive dB range từ data thực tế
+  const actualMinDb = Math.min(
+    ...magnitude_db.filter((db) => isFinite(db) && db > -Infinity)
+  );
+  const actualMaxDb = Math.max(
+    ...magnitude_db.filter((db) => isFinite(db) && db < Infinity)
+  );
+  const dbPadding = Math.max(5, (actualMaxDb - actualMinDb) * 0.1); // 10% padding
+  const minDb = Math.max(-120, Math.floor(actualMinDb - dbPadding));
+  const maxDb = Math.min(20, Math.ceil(actualMaxDb + dbPadding));
   const dbRange = maxDb - minDb;
+
+  // Linear scale cho frequencies (từ 0 đến max)
+  const minFreq = 0;
+  const maxFreq = frequencies[frequencies.length - 1] || 22050;
+  const freqRange = maxFreq - minFreq;
+
+  const bars = frequencies.length;
 
   for (let i = 0; i < bars; i++) {
     const db = magnitude_db[i];
     const normalized = (db - minDb) / dbRange;
     const amp = Math.max(0, Math.min(1, normalized)) * plotHeight;
-    const x = padding + i * barWidth;
+
+    // Linear scale cho trục X
+    const freq = frequencies[i];
+    const xNorm = (freq - minFreq) / freqRange;
+    const x = padding + xNorm * plotWidth;
     const y = padding + plotHeight - amp;
 
     if (isOverlay && overlayColor) {
@@ -401,55 +320,87 @@ function drawFFT(
       ctx.fillStyle = grad;
     }
 
-    const barW = Math.min(barWidth * 0.7, plotWidth - (x - padding));
+    // Tính barWidth dựa trên khoảng cách linear scale
+    const nextFreq = i < bars - 1 ? frequencies[i + 1] : maxFreq;
+    const nextXNorm = (nextFreq - minFreq) / freqRange;
+    const nextX = padding + nextXNorm * plotWidth;
+    const barW = Math.max(
+      1,
+      Math.min((nextX - x) * 0.9, plotWidth - (x - padding))
+    );
     const barH = Math.min(amp, padding + plotHeight - y);
+
     if (barW > 0 && barH > 0) {
       ctx.fillRect(x, y, barW, barH);
     }
   }
 
   if (!isOverlay) {
-    ctx.strokeStyle = "rgba(255,255,255,0.16)";
-    ctx.lineWidth = 1;
-
+    // Vẽ axes chính (border)
+    ctx.strokeStyle = "rgba(255,255,255,0.3)";
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
+    // Bottom axis
+    ctx.moveTo(padding, padding + plotHeight);
+    ctx.lineTo(padding + plotWidth, padding + plotHeight);
+    // Left axis
+    ctx.moveTo(padding, padding);
+    ctx.lineTo(padding, padding + plotHeight);
+    // Top axis
     ctx.moveTo(padding, padding);
     ctx.lineTo(padding + plotWidth, padding);
-    ctx.stroke();
-
-    const yMid = padding + (1 - Math.abs(-60 - minDb) / dbRange) * plotHeight;
-    ctx.beginPath();
-    ctx.moveTo(padding, yMid);
-    ctx.lineTo(padding + plotWidth, yMid);
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.moveTo(padding, padding + plotHeight);
+    // Right axis
+    ctx.moveTo(padding + plotWidth, padding);
     ctx.lineTo(padding + plotWidth, padding + plotHeight);
     ctx.stroke();
 
-    ctx.fillStyle = "rgba(255,255,255,0.6)";
+    // Vẽ grid lines và labels cho trục Y (adaptive)
+    ctx.strokeStyle = "rgba(255,255,255,0.25)"; // Tăng độ đậm từ 0.16
+    ctx.lineWidth = 1;
+    ctx.fillStyle = "rgba(255,255,255,0.8)"; // Tăng độ đậm từ 0.6
     ctx.font = "10px system-ui";
     ctx.textAlign = "left";
-    ctx.fillText("0 dB", padding, padding - 2);
-    ctx.fillText("-60", padding, yMid - 2);
-    ctx.fillText("-120", padding, padding + plotHeight - 2);
 
-    const minFreq = frequencies[0] || 0;
-    const maxFreq = frequencies[frequencies.length - 1] || 22050;
+    // Tính số grid lines phù hợp
+    const dbStep = Math.pow(10, Math.floor(Math.log10(dbRange)) - 1) * 5; // Bước 5, 10, 20, 50...
+    const gridDbValues = [];
+    for (
+      let db = Math.ceil(minDb / dbStep) * dbStep;
+      db <= maxDb;
+      db += dbStep
+    ) {
+      gridDbValues.push(db);
+    }
+
+    gridDbValues.forEach((db) => {
+      const yNorm = (db - minDb) / dbRange;
+      const y = padding + (1 - yNorm) * plotHeight;
+      ctx.beginPath();
+      ctx.moveTo(padding, y);
+      ctx.lineTo(padding + plotWidth, y);
+      ctx.stroke();
+      // Điều chỉnh vị trí label để không bị che
+      ctx.fillText(
+        `${db >= 0 ? "+" : ""}${Math.round(db)} dB`,
+        padding - 2,
+        y + 4
+      );
+    });
+
+    // Vẽ grid lines và labels cho trục X (linear scale)
     ctx.textAlign = "center";
-    const ticks = 6;
-    for (let i = 0; i < ticks; i++) {
-      const ratio = i / (ticks - 1);
-      const freq = minFreq + ratio * (maxFreq - minFreq);
-      const x = padding + ratio * plotWidth;
-      ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    const tickFreqs = [0, 1000, 2000, 5000, 10000, 15000, 20000];
+    tickFreqs.forEach((f) => {
+      if (f < minFreq || f > maxFreq) return;
+      const xNorm = (f - minFreq) / freqRange;
+      const x = padding + xNorm * plotWidth;
+      ctx.strokeStyle = "rgba(255,255,255,0.2)"; // Tăng độ đậm từ 0.12
       ctx.beginPath();
       ctx.moveTo(x, padding + plotHeight);
       ctx.lineTo(x, padding + plotHeight + 4);
       ctx.stroke();
-      ctx.fillText(formatFrequency(freq), x, padding + plotHeight + 12);
-    }
+      ctx.fillText(formatFrequency(f), x, padding + plotHeight + 12);
+    });
   }
 }
 
@@ -462,27 +413,57 @@ function drawFFTRealTime(ctx, analyser) {
 
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-  const padding = 2;
+  const padding = 12; // Tăng padding từ 2 lên 12 để có chỗ cho labels
   const plotWidth = logicalWidth - padding * 2;
-  const plotHeight = logicalHeight - padding * 2;
+  const plotHeight = logicalHeight - padding * 2 - 12; // Trừ thêm 12 cho labels
 
   const bufferLength = analyser.frequencyBinCount;
   const dataArray = new Uint8Array(bufferLength);
   analyser.getByteFrequencyData(dataArray);
 
-  const barWidth = plotWidth / bufferLength;
-  const minDb = -120;
-  const maxDb = 20;
-  const dbRange = maxDb - minDb;
+  // Tính adaptive dB range từ data real-time
+  let actualMinDb = Infinity;
+  let actualMaxDb = -Infinity;
+  const sampleRate = audioContext?.sampleRate || 44100;
+  const nyquist = sampleRate / 2;
 
   for (let i = 0; i < bufferLength; i++) {
     const value = dataArray[i];
     const normalized = value / 255;
-    const db = minDb + normalized * dbRange;
+    const db = -120 + normalized * 140; // -120 to +20 dB range từ analyser
+    if (isFinite(db)) {
+      actualMinDb = Math.min(actualMinDb, db);
+      actualMaxDb = Math.max(actualMaxDb, db);
+    }
+  }
 
+  // Nếu không có data, dùng default range
+  if (!isFinite(actualMinDb) || !isFinite(actualMaxDb)) {
+    actualMinDb = -120;
+    actualMaxDb = 20;
+  }
+
+  const dbPadding = Math.max(5, (actualMaxDb - actualMinDb) * 0.1);
+  const minDb = Math.max(-120, Math.floor(actualMinDb - dbPadding));
+  const maxDb = Math.min(20, Math.ceil(actualMaxDb + dbPadding));
+  const dbRange = maxDb - minDb;
+
+  // Linear scale cho frequencies (từ 0 đến max)
+  const minFreq = 0;
+  const maxFreq = nyquist;
+  const freqRange = maxFreq - minFreq;
+
+  for (let i = 0; i < bufferLength; i++) {
+    const value = dataArray[i];
+    const normalized = value / 255;
+    const db = -120 + normalized * 140;
     const normalizedAmp = (db - minDb) / dbRange;
     const amp = Math.max(0, Math.min(1, normalizedAmp)) * plotHeight;
-    const x = padding + i * barWidth;
+
+    // Linear scale cho trục X
+    const freq = (i / bufferLength) * nyquist;
+    const xNorm = (freq - minFreq) / freqRange;
+    const x = padding + xNorm * plotWidth;
     const y = padding + plotHeight - amp;
 
     const grad = ctx.createLinearGradient(0, y, 0, padding + plotHeight);
@@ -490,69 +471,162 @@ function drawFFTRealTime(ctx, analyser) {
     grad.addColorStop(1, "#7f5cff");
     ctx.fillStyle = grad;
 
-    const barW = Math.min(barWidth * 0.7, plotWidth - (x - padding));
+    // Tính barWidth dựa trên linear scale
+    const nextFreq = ((i + 1) / bufferLength) * nyquist;
+    const nextXNorm = (nextFreq - minFreq) / freqRange;
+    const nextX = padding + nextXNorm * plotWidth;
+    const barW = Math.max(
+      1,
+      Math.min((nextX - x) * 0.9, plotWidth - (x - padding))
+    );
     const barH = Math.min(amp, padding + plotHeight - y);
+
     if (barW > 0 && barH > 0) {
       ctx.fillRect(x, y, barW, barH);
     }
   }
 
-  if (originalMode && originalData?.fft) {
-    drawFFTRealTimeOverlay(
-      ctx,
-      originalData.fft.frequencies,
-      originalData.fft.magnitude_db,
-      padding,
-      plotWidth,
-      plotHeight,
-      bufferLength
-    );
+  // Vẽ axes chính (border)
+  ctx.strokeStyle = "rgba(255,255,255,0.3)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  // Bottom axis
+  ctx.moveTo(padding, padding + plotHeight);
+  ctx.lineTo(padding + plotWidth, padding + plotHeight);
+  // Left axis
+  ctx.moveTo(padding, padding);
+  ctx.lineTo(padding, padding + plotHeight);
+  // Top axis
+  ctx.moveTo(padding, padding);
+  ctx.lineTo(padding + plotWidth, padding);
+  // Right axis
+  ctx.moveTo(padding + plotWidth, padding);
+  ctx.lineTo(padding + plotWidth, padding + plotHeight);
+  ctx.stroke();
+
+  // Vẽ grid lines và labels cho trục Y (adaptive)
+  ctx.strokeStyle = "rgba(255,255,255,0.25)";
+  ctx.lineWidth = 1;
+  ctx.fillStyle = "rgba(255,255,255,0.8)";
+  ctx.font = "10px system-ui";
+  ctx.textAlign = "left";
+
+  // Tính số grid lines phù hợp
+  const dbStep = Math.pow(10, Math.floor(Math.log10(dbRange)) - 1) * 5;
+  const gridDbValues = [];
+  for (let db = Math.ceil(minDb / dbStep) * dbStep; db <= maxDb; db += dbStep) {
+    gridDbValues.push(db);
   }
+
+  gridDbValues.forEach((db) => {
+    const yNorm = (db - minDb) / dbRange;
+    const y = padding + (1 - yNorm) * plotHeight;
+    ctx.beginPath();
+    ctx.moveTo(padding, y);
+    ctx.lineTo(padding + plotWidth, y);
+    ctx.stroke();
+    // Điều chỉnh vị trí label để không bị che
+    ctx.fillText(
+      `${db >= 0 ? "+" : ""}${Math.round(db)} dB`,
+      padding - 2,
+      y + 4
+    );
+  });
+
+  // Vẽ grid lines và labels cho trục X (linear scale)
+  ctx.textAlign = "center";
+  const tickFreqs = [0, 1000, 2000, 5000, 10000, 15000, 20000];
+  tickFreqs.forEach((f) => {
+    if (f < minFreq || f > maxFreq) return;
+    const xNorm = (f - minFreq) / freqRange;
+    const x = padding + xNorm * plotWidth;
+    ctx.strokeStyle = "rgba(255,255,255,0.2)";
+    ctx.beginPath();
+    ctx.moveTo(x, padding + plotHeight);
+    ctx.lineTo(x, padding + plotHeight + 4);
+    ctx.stroke();
+    ctx.fillText(formatFrequency(f), x, padding + plotHeight + 12);
+  });
 }
 
-function drawFFTRealTimeOverlay(
-  ctx,
-  frequencies,
-  magnitude_db,
-  padding,
-  plotWidth,
-  plotHeight,
-  realTimeBins
-) {
-  if (!ctx || !frequencies || frequencies.length === 0 || !realTimeBins) return;
+function drawFFTRealTimeOverlay(ctx, analyser) {
+  if (!ctx || !analyser) return;
 
-  const minDb = -120;
-  const maxDb = 20;
-  const dbRange = maxDb - minDb;
-  const barWidth = plotWidth / realTimeBins;
+  const canvas = ctx.canvas;
+  const logicalWidth = canvas.width / window.devicePixelRatio;
+  const logicalHeight = canvas.height / window.devicePixelRatio;
 
-  const sampleRate =
-    audioContext?.sampleRate || currentAudioData?.sample_rate || 44100;
-  const nyquist = sampleRate / 2;
+  const padding = 12; // Đồng bộ với drawFFTRealTime()
+  const plotWidth = logicalWidth - padding * 2;
+  const plotHeight = logicalHeight - padding * 2 - 12; // Trừ 12px cho labels
 
-  ctx.fillStyle = "#ffd700";
+  const bufferLength = analyser.frequencyBinCount;
+  const dataArray = new Uint8Array(bufferLength);
+  analyser.getByteFrequencyData(dataArray);
 
-  for (let i = 0; i < realTimeBins; i++) {
-    const freq = (i / realTimeBins) * nyquist;
+  // Tính adaptive dB range từ data real-time (dùng cùng range với processed)
+  // Lấy range từ processed analyser nếu có
+  let minDb = -120;
+  let maxDb = 20;
+  let dbRange = maxDb - minDb;
 
-    let closestIdx = 0;
-    let minDiff = Math.abs(frequencies[0] - freq);
-    for (let j = 1; j < frequencies.length; j++) {
-      const diff = Math.abs(frequencies[j] - freq);
-      if (diff < minDiff) {
-        minDiff = diff;
-        closestIdx = j;
+  if (analyserNode) {
+    const processedData = new Uint8Array(analyserNode.frequencyBinCount);
+    analyserNode.getByteFrequencyData(processedData);
+
+    let actualMinDb = Infinity;
+    let actualMaxDb = -Infinity;
+    for (let i = 0; i < processedData.length; i++) {
+      const value = processedData[i];
+      const normalized = value / 255;
+      const db = -120 + normalized * 140;
+      if (isFinite(db)) {
+        actualMinDb = Math.min(actualMinDb, db);
+        actualMaxDb = Math.max(actualMaxDb, db);
       }
     }
 
-    const db = magnitude_db[closestIdx];
-    const normalized = (db - minDb) / dbRange;
-    const amp = Math.max(0, Math.min(1, normalized)) * plotHeight;
-    const x = padding + i * barWidth;
+    if (isFinite(actualMinDb) && isFinite(actualMaxDb)) {
+      const dbPadding = Math.max(5, (actualMaxDb - actualMinDb) * 0.1);
+      minDb = Math.max(-120, Math.floor(actualMinDb - dbPadding));
+      maxDb = Math.min(20, Math.ceil(actualMaxDb + dbPadding));
+      dbRange = maxDb - minDb;
+    }
+  }
+
+  // Linear scale cho frequencies (từ 0 đến max)
+  const sampleRate = audioContext?.sampleRate || 44100;
+  const nyquist = sampleRate / 2;
+  const minFreq = 0;
+  const maxFreq = nyquist;
+  const freqRange = maxFreq - minFreq;
+
+  ctx.fillStyle = "rgba(255, 215, 0, 0.6)"; // Màu vàng mờ
+
+  for (let i = 0; i < bufferLength; i++) {
+    const value = dataArray[i];
+    const normalized = value / 255;
+    const db = -120 + normalized * 140;
+
+    const normalizedAmp = (db - minDb) / dbRange;
+    const amp = Math.max(0, Math.min(1, normalizedAmp)) * plotHeight;
+
+    // Linear scale cho trục X
+    const freq = (i / bufferLength) * nyquist;
+    const xNorm = (freq - minFreq) / freqRange;
+    const x = padding + xNorm * plotWidth;
     const y = padding + plotHeight - amp;
 
-    const barW = Math.min(barWidth * 0.7, plotWidth - (x - padding));
+    // Tính barWidth dựa trên linear scale
+    const nextFreq = ((i + 1) / bufferLength) * nyquist;
+    const nextXNorm = (nextFreq - minFreq) / freqRange;
+    const nextX = padding + nextXNorm * plotWidth;
+    const barW = Math.max(
+      1,
+      Math.min((nextX - x) * 0.9, plotWidth - (x - padding))
+    );
     const barH = Math.min(amp, padding + plotHeight - y);
+
     if (barW > 0 && barH > 0) {
       ctx.fillRect(x, y, barW, barH);
     }
@@ -790,31 +864,26 @@ async function uploadAudio(file) {
 
     const data = await res.json();
     if (data.success) {
-      if (!originalData || originalData.filename !== currentFilename) {
-        const durationGuess =
-          currentAudioData?.duration ||
-          data.spectrogram?.times?.[data.spectrogram.times.length - 1] ||
-          0;
-        originalData = {
-          filename: currentFilename,
-          duration: durationGuess,
-          sample_rate: currentAudioData?.sample_rate,
-          waveform: currentAudioData?.waveform,
-        };
-      }
+      // Cleanup original audio của file cũ
+      cleanupOriginalAudio();
+
       currentFilename = data.filename;
       currentAudioData = data;
+      // Lưu original data để so sánh
+      if (!currentAudioData.original) {
+        currentAudioData.original = {
+          waveform: data.waveform ? { ...data.waveform } : null,
+          fft: null, // Sẽ được lưu sau khi analyze
+        };
+      }
+
+      // Load original audio buffer nếu toggle bật
+      if (showOriginalOverlay) {
+        await loadOriginalAudioBuffer();
+      }
 
       const detectedMode = data.detected_mode || pickRandomMode();
       setModeLabel(detectedMode);
-
-      originalData = {
-        filename: data.filename,
-        duration: data.duration,
-        sample_rate: data.sample_rate,
-        waveform: data.waveform,
-      };
-      setOriginalToggle(false);
 
       const trackName = document.querySelector(".track-name");
       if (trackName) trackName.textContent = data.filename;
@@ -852,6 +921,7 @@ async function uploadAudio(file) {
         audioSource.disconnect();
         audioSource = null;
       }
+      connectedAudioElement = null;
       analyserNode = null;
 
       updateTimelineLabels(data.duration);
@@ -996,8 +1066,6 @@ async function loadPlaylistItem(item) {
 
   currentPlaylistId = item.id || item.filename;
   currentFilename = item.filename;
-  originalData = null;
-  setOriginalToggle(false);
   currentAudioData = currentAudioData || {};
   currentAudioData.filename = item.filename;
   currentAudioData.name = item.name || item.filename;
@@ -1052,28 +1120,17 @@ async function analyzeAudio() {
       if (data.fft) {
         if (!currentAudioData) currentAudioData = {};
         currentAudioData.fft = data.fft;
-        if (
-          originalData &&
-          originalData.filename === currentFilename &&
-          !originalData.fft
-        ) {
-          originalData.fft = data.fft;
+        // Lưu original FFT để so sánh
+        if (!currentAudioData.original) {
+          currentAudioData.original = {};
+        }
+        if (!currentAudioData.original.fft) {
+          currentAudioData.original.fft = { ...data.fft };
         }
       }
 
       if (fftCtx && data.fft && !isPlaying) {
         drawFFT(fftCtx, data.fft.frequencies, data.fft.magnitude_db);
-
-        if (originalMode && originalData?.fft) {
-          drawFFT(
-            fftCtx,
-            originalData.fft.frequencies,
-            originalData.fft.magnitude_db,
-            true,
-            "#ffd700"
-          );
-        }
-
         updateFFTLabels(data.fft.frequencies);
       }
 
@@ -1088,13 +1145,6 @@ async function analyzeAudio() {
         );
 
         updateSpectrogramLabels(data.spectrogram.times);
-        if (
-          originalData &&
-          originalData.filename === currentFilename &&
-          !originalData.spectrogram
-        ) {
-          originalData.spectrogram = data.spectrogram;
-        }
       }
     }
   } catch (error) {
@@ -1104,8 +1154,11 @@ async function analyzeAudio() {
   }
 }
 
-async function processEQ() {
+async function processEQ(eqGainsToUse = null) {
   if (!currentFilename) return;
+
+  // Dùng snapshot nếu có, không thì dùng eqGains hiện tại
+  const gains = eqGainsToUse || eqGains;
 
   setLoading(true, "Processing EQ...");
   try {
@@ -1114,7 +1167,7 @@ async function processEQ() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         filename: currentFilename,
-        eq_gains: eqGains,
+        eq_gains: gains,
       }),
     });
 
@@ -1137,24 +1190,42 @@ async function processEQ() {
 
       if (waveformCtx && data.waveform) {
         const waveformDuration = duration || 1;
+        // Vẽ processed waveform (màu xanh)
         drawWaveform(
           waveformCtx,
           data.waveform.data,
           data.waveform.time,
           waveformDuration
         );
+
+        // Vẽ original waveform overlay (màu vàng mờ) nếu có và toggle bật
+        if (showOriginalOverlay && currentAudioData?.original?.waveform) {
+          drawWaveform(
+            waveformCtx,
+            currentAudioData.original.waveform.data,
+            currentAudioData.original.waveform.time,
+            waveformDuration,
+            "rgba(255, 215, 0, 0.6)", // Màu vàng mờ
+            true // isOverlay
+          );
+        }
+
+        if (!currentAudioData) currentAudioData = {};
+        currentAudioData.waveform = data.waveform;
       }
 
       if (fftCtx && data.fft && !isPlaying) {
+        // Vẽ processed FFT (màu xanh)
         drawFFT(fftCtx, data.fft.frequencies, data.fft.magnitude_db);
 
-        if (originalMode && originalData?.fft) {
+        // Vẽ original FFT overlay (màu vàng mờ) nếu có và toggle bật
+        if (showOriginalOverlay && currentAudioData?.original?.fft) {
           drawFFT(
             fftCtx,
-            originalData.fft.frequencies,
-            originalData.fft.magnitude_db,
-            true,
-            "#ffd700"
+            currentAudioData.original.fft.frequencies,
+            currentAudioData.original.fft.magnitude_db,
+            true, // isOverlay
+            "rgba(255, 215, 0, 0.6)" // Màu vàng mờ
           );
         }
 
@@ -1191,23 +1262,35 @@ function scheduleEqApply(options = {}) {
   const { wasPlaying = false, savedPosition = 0 } = options;
   clearTimeout(eqUpdateTimer);
   const runId = ++eqRunId;
+  // Snapshot eqGains để tránh race condition
+  const eqGainsSnapshot = [...eqGains];
   eqUpdateTimer = setTimeout(
-    () => performEqUpdate(runId, { wasPlaying, savedPosition }),
+    () =>
+      performEqUpdate(runId, {
+        wasPlaying,
+        savedPosition,
+        eqGains: eqGainsSnapshot,
+      }),
     300
   );
 }
 
-async function performEqUpdate(runId, { wasPlaying, savedPosition }) {
+async function performEqUpdate(
+  runId,
+  { wasPlaying, savedPosition, eqGains: eqGainsSnapshot }
+) {
   if (runId !== eqRunId) return;
   if (eqIsRunning) return;
 
   eqIsRunning = true;
   try {
-    await processEQ();
+    await processEQ(eqGainsSnapshot);
     if (runId !== eqRunId) return;
 
     if (wasPlaying) {
-      const newAudio = await loadAudioWithEQ();
+      // Thêm check eqRunId trước khi load audio
+      if (runId !== eqRunId) return;
+      const newAudio = await loadAudioWithEQ(eqGainsSnapshot);
       if (!newAudio) return;
 
       newAudio.currentTime = savedPosition;
@@ -1222,6 +1305,16 @@ async function performEqUpdate(runId, { wasPlaying, savedPosition }) {
         await newAudio.play();
         isPlaying = true;
         togglePlayPauseIcon();
+
+        // Load và start original audio nếu toggle bật
+        if (showOriginalOverlay) {
+          if (!originalAudioBuffer && currentFilename) {
+            await loadOriginalAudioBuffer();
+          }
+          if (originalAudioBuffer) {
+            startOriginalAudio(savedPosition * (newAudio.duration || 0));
+          }
+        }
       } catch (error) {
         if (error.name !== "AbortError") {
           console.error("Error playing audio:", error);
@@ -1256,12 +1349,6 @@ async function performEqUpdate(runId, { wasPlaying, savedPosition }) {
 function updateEQGain(bandIndex, value) {
   const gainDb = (value / 100) * 24 - 12;
   eqGains[bandIndex] = gainDb;
-
-  if (originalMode) {
-    setOriginalToggle(false);
-    eqChangedDuringOriginal = true;
-    originalMode = false;
-  }
 
   scheduleEQResponse();
 
@@ -1397,7 +1484,23 @@ function setupSeekbar() {
       audioElement.duration &&
       currentAudioData
     ) {
-      audioElement.currentTime = position * audioElement.duration;
+      const seekTime = position * audioElement.duration;
+      audioElement.currentTime = seekTime;
+
+      // Seek original audio nếu toggle bật và đang phát
+      if (showOriginalOverlay && isPlaying) {
+        if (originalAudioBuffer) {
+          stopOriginalAudio();
+          startOriginalAudio(seekTime);
+        } else if (currentFilename) {
+          // Load buffer async, không block seek
+          loadOriginalAudioBuffer().then(() => {
+            if (originalAudioBuffer && isPlaying) {
+              startOriginalAudio(seekTime);
+            }
+          });
+        }
+      }
     }
   };
 
@@ -1465,7 +1568,6 @@ window.addEventListener("DOMContentLoaded", () => {
   eqCurveCtx = initCanvas("eq-curve");
 
   setModeLabel("None");
-  setOriginalToggle(false);
 
   updateEQCurveLabels();
 
@@ -1495,14 +1597,70 @@ window.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  const originalToggle = document.getElementById("originalToggle");
-  if (originalToggle) {
-    originalToggle.addEventListener("change", async (e) => {
-      await toggleOriginalMode(e.target.checked);
+  scheduleEQResponse();
+
+  // Toggle hiển thị original overlay
+  const showOriginalToggle = document.getElementById("showOriginalToggle");
+  if (showOriginalToggle) {
+    showOriginalToggle.checked = showOriginalOverlay;
+    showOriginalToggle.addEventListener("change", async (e) => {
+      showOriginalOverlay = e.target.checked;
+
+      if (showOriginalOverlay) {
+        // Load original audio buffer nếu chưa có
+        if (!originalAudioBuffer && currentFilename) {
+          await loadOriginalAudioBuffer();
+        }
+        // Start original audio nếu đang phát
+        if (isPlaying && originalAudioBuffer && audioElement) {
+          startOriginalAudio(audioElement.currentTime || 0);
+        }
+      } else {
+        // Cleanup original audio khi toggle tắt
+        cleanupOriginalAudio();
+      }
+
+      // Vẽ lại visualization nếu có data
+      if (currentAudioData) {
+        if (currentAudioData.waveform && waveformCtx) {
+          const duration = currentAudioData.duration || 1;
+          drawWaveform(
+            waveformCtx,
+            currentAudioData.waveform.data,
+            currentAudioData.waveform.time,
+            duration
+          );
+          if (showOriginalOverlay && currentAudioData.original?.waveform) {
+            drawWaveform(
+              waveformCtx,
+              currentAudioData.original.waveform.data,
+              currentAudioData.original.waveform.time,
+              duration,
+              "rgba(255, 215, 0, 0.6)",
+              true
+            );
+          }
+        }
+        if (currentAudioData.fft && fftCtx && !isPlaying) {
+          drawFFT(
+            fftCtx,
+            currentAudioData.fft.frequencies,
+            currentAudioData.fft.magnitude_db
+          );
+          if (showOriginalOverlay && currentAudioData.original?.fft) {
+            drawFFT(
+              fftCtx,
+              currentAudioData.original.fft.frequencies,
+              currentAudioData.original.fft.magnitude_db,
+              true,
+              "rgba(255, 215, 0, 0.6)"
+            );
+          }
+          updateFFTLabels(currentAudioData.fft.frequencies);
+        }
+      }
     });
   }
-
-  scheduleEQResponse();
 
   playlist = loadPlaylistFromStorage();
   renderPlaylistUI();
@@ -1711,11 +1869,6 @@ function setupAutoEQ() {
         updateEQBarsUI();
         scheduleEQResponse();
 
-        if (originalMode) {
-          setOriginalToggle(false);
-          originalMode = false;
-        }
-
         const wasPlaying = isPlaying && audioElement;
         let savedPosition = 0;
         if (wasPlaying) {
@@ -1774,7 +1927,32 @@ function setupWebAudioAPI(audioElement) {
       return false;
     }
 
-    if (audioSource && audioElement._audioSourceConnected) {
+    // Nếu audioSource đã tồn tại và đang kết nối với audioElement khác
+    if (
+      audioSource &&
+      connectedAudioElement &&
+      connectedAudioElement !== audioElement
+    ) {
+      // Disconnect audioSource cũ
+      try {
+        audioSource.disconnect();
+      } catch (e) {
+        // Ignore error if already disconnected
+      }
+      // Xóa flag của audioElement cũ
+      if (connectedAudioElement._audioSourceConnected) {
+        delete connectedAudioElement._audioSourceConnected;
+      }
+      audioSource = null;
+      connectedAudioElement = null;
+    }
+
+    // Nếu audioSource đã tồn tại và đang kết nối với cùng audioElement
+    if (
+      audioSource &&
+      connectedAudioElement === audioElement &&
+      audioElement._audioSourceConnected
+    ) {
       return true;
     }
 
@@ -1799,9 +1977,11 @@ function setupWebAudioAPI(audioElement) {
         analyserNode.connect(audioContext.destination);
 
         audioElement._audioSourceConnected = true;
+        connectedAudioElement = audioElement; // Lưu reference
       } catch (error) {
         if (error.name === "InvalidStateError") {
           audioElement._audioSourceConnected = true;
+          connectedAudioElement = audioElement;
           return false;
         }
         throw error;
@@ -1815,8 +1995,110 @@ function setupWebAudioAPI(audioElement) {
   }
 }
 
-async function loadAudioWithEQ() {
+async function loadOriginalAudioBuffer() {
+  if (!currentFilename || !showOriginalOverlay) return;
+
+  try {
+    const res = await fetch("/api/audio/play", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filename: currentFilename,
+        original: true,
+      }),
+    });
+
+    const data = await res.json();
+    if (!data.success) {
+      console.error("Error loading original audio:", data.error);
+      return;
+    }
+
+    const audioUrl = data.audio_url;
+    const response = await fetch(audioUrl);
+    const arrayBuffer = await response.arrayBuffer();
+
+    if (!audioContext) {
+      audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    }
+
+    originalAudioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+    console.log("Original audio buffer loaded");
+  } catch (error) {
+    console.error("Error loading original audio buffer:", error);
+  }
+}
+
+function setupOriginalAnalyser() {
+  if (!originalAudioBuffer || !audioContext || !showOriginalOverlay) {
+    cleanupOriginalAudio();
+    return false;
+  }
+
+  try {
+    if (!originalAnalyserNode) {
+      originalAnalyserNode = audioContext.createAnalyser();
+      originalAnalyserNode.fftSize = 2048;
+      originalAnalyserNode.smoothingTimeConstant = 0.8;
+    }
+
+    if (originalAudioSource) {
+      try {
+        originalAudioSource.stop();
+      } catch (e) {
+        // Ignore error if already stopped
+      }
+      originalAudioSource.disconnect();
+    }
+
+    originalAudioSource = audioContext.createBufferSource();
+    originalAudioSource.buffer = originalAudioBuffer;
+    originalAudioSource.connect(originalAnalyserNode);
+    // Không connect đến destination để không phát ra loa
+
+    return true;
+  } catch (error) {
+    console.error("Error setting up original analyser:", error);
+    return false;
+  }
+}
+
+function startOriginalAudio(currentTime = 0) {
+  if (!showOriginalOverlay || !originalAudioBuffer || !audioContext) return;
+
+  try {
+    const setupSuccess = setupOriginalAnalyser();
+    if (setupSuccess && originalAudioSource) {
+      originalAudioSource.start(0, currentTime);
+    }
+  } catch (error) {
+    console.error("Error starting original audio:", error);
+  }
+}
+
+function stopOriginalAudio() {
+  if (originalAudioSource) {
+    try {
+      originalAudioSource.stop();
+    } catch (e) {
+      // Ignore error if already stopped
+    }
+    originalAudioSource.disconnect();
+    originalAudioSource = null;
+  }
+}
+
+function cleanupOriginalAudio() {
+  stopOriginalAudio();
+  originalAnalyserNode = null;
+  originalAudioBuffer = null;
+}
+
+async function loadAudioWithEQ(eqGainsToUse = null) {
   if (!currentFilename) return null;
+
+  // Dùng snapshot nếu có, không thì dùng eqGains hiện tại
+  const gains = eqGainsToUse || eqGains;
 
   setLoading(true, "Loading audio...");
   try {
@@ -1825,7 +2107,7 @@ async function loadAudioWithEQ() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         filename: currentFilename,
-        eq_gains: eqGains,
+        eq_gains: gains,
       }),
     });
 
@@ -1933,6 +2215,7 @@ async function loadAudioWithEQ() {
           audioSource.disconnect();
         } catch (e) {}
         audioSource = null;
+        connectedAudioElement = null;
 
         if (audioElement._audioSourceConnected) {
           delete audioElement._audioSourceConnected;
@@ -1982,87 +2265,17 @@ async function loadAudioWithEQ() {
   }
 }
 
-async function loadAudioOriginal() {
-  if (!currentFilename) return null;
-
-  setLoading(true, "Loading original...");
-  try {
-    const res = await fetch("/api/audio/play", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        filename: currentFilename,
-        original: true,
-      }),
-    });
-
-    const data = await res.json();
-    if (!data.success) {
-      console.error("Error loading original audio:", data.error);
-      return null;
-    }
-
-    if (!audioElement) {
-      audioElement = new Audio();
-
-      audioElement.addEventListener("loadedmetadata", () => {
-        const duration = audioElement.duration || 0;
-        if (duration) {
-          if (!currentAudioData) currentAudioData = {};
-          currentAudioData.duration = duration;
-          updateTimelineLabels(duration);
-        }
-        if (
-          !audioSource &&
-          !audioElement._audioSourceConnected &&
-          audioElement.src
-        ) {
-          setupWebAudioAPI(audioElement);
-        }
-      });
-
-      audioElement.addEventListener("timeupdate", () => {
-        if (!isDragging && audioElement.duration) {
-          currentPosition = audioElement.currentTime / audioElement.duration;
-          updateSeekbar(currentPosition);
-        }
-      });
-    }
-
-    const newUrl = data.audio_url;
-    if (audioElement.src !== newUrl) {
-      if (isPlaying) {
-        audioElement.pause();
-        isPlaying = false;
-      }
-      if (audioSource) {
-        try {
-          audioSource.disconnect();
-        } catch (e) {}
-        audioSource = null;
-        if (audioElement._audioSourceConnected) {
-          delete audioElement._audioSourceConnected;
-        }
-      }
-      audioElement.src = newUrl;
-      audioElement.load();
-    }
-
-    audioElement._mode = "original";
-    return audioElement;
-  } catch (error) {
-    console.error("Error loading original audio:", error);
-    return null;
-  } finally {
-    setLoading(false);
-  }
-}
-
 function updateRealTimeVisualization() {
   if (!isPlaying || !audioElement) return;
 
   if (fftCtx && analyserNode) {
+    // Vẽ processed FFT (màu xanh)
     drawFFTRealTime(fftCtx, analyserNode);
+
+    // Vẽ original FFT overlay (màu vàng mờ) nếu toggle bật
+    if (showOriginalOverlay && originalAnalyserNode) {
+      drawFFTRealTimeOverlay(fftCtx, originalAnalyserNode);
+    }
   }
 
   if (spectrogramCtx && spectrogramData && audioElement.duration) {
@@ -2090,13 +2303,8 @@ async function setupPlayPauseButton() {
     if (!isPlaying) {
       let audio = audioElement;
 
-      const needOriginal = originalMode;
-      const needMode = needOriginal ? "original" : "eq";
-
-      if (!audio || !audio.src || audio._mode !== needMode) {
-        audio = needOriginal
-          ? await loadAudioOriginal()
-          : await loadAudioWithEQ();
+      if (!audio || !audio.src || audio._mode !== "eq") {
+        audio = await loadAudioWithEQ();
         if (!audio) {
           alert("Không thể tải audio. Vui lòng thử lại.");
           return;
@@ -2124,6 +2332,16 @@ async function setupPlayPauseButton() {
           await audio.play();
           isPlaying = true;
           togglePlayPauseIcon();
+
+          // Load và start original audio nếu toggle bật
+          if (showOriginalOverlay) {
+            if (!originalAudioBuffer && currentFilename) {
+              await loadOriginalAudioBuffer();
+            }
+            if (originalAudioBuffer) {
+              startOriginalAudio(audio.currentTime || 0);
+            }
+          }
         } catch (error) {
           if (error.name !== "AbortError") {
             console.error("Error playing audio:", error);
@@ -2157,6 +2375,8 @@ async function setupPlayPauseButton() {
       if (audioElement) {
         audioElement.pause();
       }
+      // Pause original audio
+      stopOriginalAudio();
       isPlaying = false;
       togglePlayPauseIcon();
 

@@ -248,6 +248,36 @@ def get_processed_audio():
         return jsonify({"error": str(e)}), 500
 
 
+@main_bp.route("/api/audio/play-original", methods=["POST"])
+def get_original_audio():
+    data = request.get_json()
+    filename = data.get("filename")
+    
+    if not filename:
+        return jsonify({"error": "Filename required"}), 400
+    
+    filepath = upload_path(filename)
+    
+    if not os.path.exists(filepath):
+        return jsonify({"error": "File not found"}), 404
+    
+    try:
+        output_filename = f"original_{secure_filename(filename)}"
+        output_path = upload_path(output_filename)
+        
+        if not os.path.exists(output_path):
+            y, sr = load_audio(filepath)
+            y = normalize_peak(y, target_db=-1.0)
+            save_audio(output_path, y, sr)
+        
+        return jsonify({
+            "success": True,
+            "audio_url": f"/api/audio/file/{output_filename}"
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 @main_bp.route("/api/audio/file/<filename>", methods=["GET"])
 def serve_audio_file(filename):
     filepath = upload_path(filename)

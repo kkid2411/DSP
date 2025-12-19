@@ -422,6 +422,20 @@ body {
   margin-top: 14px;
 }
 
+.original-audio-bar {
+  position: relative;
+}
+
+.bar-header {
+  position: absolute;
+  top: -20px;
+  left: 0;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.6);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
 .transport {
   display: flex;
   align-items: center;
